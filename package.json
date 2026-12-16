@@ -1,0 +1,37 @@
+{
+  "name": "@local/ctx-editor",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "description": "Edit, hide, and delete conversation turns in the stored session log. Deleting a turn from an assistant message keeps only the human prompt; clearing everything removes the session.",
+  "exports": {
+    ".": "./index.js",
+    "./delete": "./delete.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "delete.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-chat"
+      ]
+    }
+  }
+}

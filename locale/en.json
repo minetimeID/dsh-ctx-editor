@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Context editor",
+    "description": "Edit or hide any message in the conversation context before it reaches the model. Tool results are shown read-only."
+  }
+}
