@@ -1,15 +1,16 @@
 /** 上下文编辑器 — Host 半。
  *
- * 三条通道一起推：
- *   ① 内存：直接重写 session.log[seq] 的内容块，模型立刻看到新内容
- *   ② 磁盘：原子替换会话日志文件里的那一行（seq 不变、事件数不变、类型不变）
- *   ③ 界面：返回 disk 状态，前端提示刷新后即可看到新内容
+ * 「编辑」是非破坏性的：
+ *   ① 会话日志文件（磁盘原文）从不因编辑被改写，永远保留原文；
+ *   ② 规则文件先落盘成功，再把修改后的内容覆盖到会话内存事件（session.log / session.data.events）
+ *      并叠加 deriveMessages / deriveEventMessage 补丁，模型与界面立即看到新内容；
+ *   ③ 重置（reset）随时从 originalContent / 磁盘原文恢复，绝不丢原文。
  *
  * 「隐藏」用规则文件 + deriveMessages 出口过滤实现；空消息会被 provider
- * 拒绝，所以隐藏不能靠改内容实现。
+ * 拒绝，所以隐藏不能靠改内容实现，编辑也拒绝产出空 content。
  *
- * 「删除轮次」是唯一会改变事件总数的操作。它把日志在磁盘上重排成新的稠密
- * seq，然后同步内存、派生缓存、表面投影、各服务缓存和持久化句柄。
+ * 「删除轮次」是唯一会改变事件总数的操作。写盘时把编辑规则涉及的消息还原为磁盘原文后再重排，
+ * 保证磁盘原文不被后续删除悄悄污染；内存中仍保留编辑后的内容。
  * 具体变换见 ./delete.js，这里只负责把它接到运行时上。
  *
  * 编辑/隐藏的铁律：绝不新增事件、绝不改 seq、绝不改事件类型。
@@ -23,14 +24,40 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import zlib from 'node:zlib'
-import { ZSTD_MAGIC, planTurnDeletion, planPurgeDeletion, planPartialDeletion, planKeepPromptDeletion, turnRegions, protectedHeadOf, rewriteLogFile, sessionIsEmpty } from './delete.js'
+import { planTurnDeletion, planPurgeDeletion, planPartialDeletion, planKeepPromptDeletion, turnRegions, turnsAtSeqs, protectedHeadOf, rewriteLogFile, decodeFrames, sessionIsEmpty } from './delete.js'
 
-/** session -> Map<messageId, rule>，rule = { kind:'hide' } | { kind:'edit', content } */
+/** session -> Map<messageId, rule>，rule = { kind:'hide' } | { kind:'edit', content, originalContent } */
 const rulesBySession = new WeakMap()
 
 /** 已打补丁的 session 实例 */
 const patched = new WeakSet()
+
+/** 会话级串行锁：同一 sessionId 的写操作（编辑/隐藏/还原/删除）严格排队执行。 */
+const sessionLocks = new Map()
+
+function withSessionLock(sessionId, fn) {
+  const key = String(sessionId)
+  const prev = sessionLocks.get(key) ?? Promise.resolve()
+  const next = prev.catch(() => {}).then(fn)
+  const tail = next.catch(() => {})
+  sessionLocks.set(key, tail)
+  void tail.finally(() => { if (sessionLocks.get(key) === tail) sessionLocks.delete(key) })
+  return next
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
+
+/** agent 是否处于非空闲状态（含 phase.kind === 'maintenance' 等，不只看 status）。 */
+function isAgentBusy(agent) {
+  if (agent === undefined || agent === null) return false
+  if (agent.status === 'running') return true
+  if (typeof agent.phase?.kind === 'string' && agent.phase.kind !== 'idle') return true
+  return false
+}
+
+function cloneContent(content) {
+  try { return structuredClone(content) } catch { return JSON.parse(JSON.stringify(content)) }
+}
 
 // ---------- 规则文件 ----------
 
@@ -53,7 +80,11 @@ function readRules(sessionId) {
       if (typeof entry?.target !== 'string' || entry.target === '') continue
       if (entry.kind === 'hide') table.set(entry.target, { kind: 'hide' })
       else if (entry.kind === 'edit' && Array.isArray(entry.content)) {
-        table.set(entry.target, { kind: 'edit', content: entry.content })
+        table.set(entry.target, {
+          kind: 'edit',
+          content: entry.content,
+          originalContent: Array.isArray(entry.originalContent) ? entry.originalContent : undefined,
+        })
       }
     }
   } catch { /* 无文件即无规则 */ }
@@ -64,7 +95,9 @@ function writeRules(sessionId, table) {
   const dir = storeDir()
   fs.mkdirSync(dir, { recursive: true })
   const rules = [...table.entries()].map(([target, rule]) => (
-    rule.kind === 'hide' ? { target, kind: 'hide' } : { target, kind: 'edit', content: rule.content }
+    rule.kind === 'hide'
+      ? { target, kind: 'hide' }
+      : { target, kind: 'edit', content: rule.content, ...(Array.isArray(rule.originalContent) ? { originalContent: rule.originalContent } : {}) }
   ))
   const payload = JSON.stringify({ version: 1, sessionId: String(sessionId), rules }, null, 2)
   const file = storePath(sessionId)
@@ -152,23 +185,7 @@ function resetSessionCaches(ctx, session) {
   let view
   try { view = session.readonlyView() } catch { view = undefined }
 
-  // ① sessionData 的 State 注册表
-  try {
-    const entries = ctx.get?.('sessionData')?.states?.entries
-    if (entries instanceof Map && view !== undefined) {
-      for (const entry of entries.values()) clearCells(entry, view)
-      done.push('sessionData')
-    }
-  } catch { /* 忽略 */ }
-
-  // ② sessionProjections 的视图注册表
-  try {
-    const viewCells = ctx.get?.('sessionProjections')?.viewCells
-    if (viewCells instanceof Map && view !== undefined) {
-      for (const entry of viewCells.values()) clearCells(entry, view)
-      done.push('sessionProjections')
-    }
-  } catch { /* 忽略 */ }
+  invalidateProjectionCells(ctx, session, done)
 
   // ③ tokenMeter 按会话缓存的计价表
   try {
@@ -205,6 +222,35 @@ function resetSessionCaches(ctx, session) {
   } catch { /* 忽略 */ }
 
   return done
+}
+
+/** 只清 sessionData / sessionProjections 的按视图缓存 cell（编辑/还原后让 turnOutline 等立即重折）。 */
+function invalidateProjectionCells(ctx, session, done = []) {
+  let view
+  try { view = session.readonlyView() } catch { view = undefined }
+  try {
+    const entries = ctx?.get?.('sessionData')?.states?.entries
+    if (entries instanceof Map && view !== undefined) {
+      for (const entry of entries.values()) clearCells(entry, view)
+      done.push('sessionData')
+    }
+  } catch { /* 忽略 */ }
+  try {
+    const viewCells = ctx?.get?.('sessionProjections')?.viewCells
+    if (viewCells instanceof Map && view !== undefined) {
+      for (const entry of viewCells.values()) clearCells(entry, view)
+      done.push('sessionProjections')
+    }
+  } catch { /* 忽略 */ }
+  return done
+}
+
+/** 清掉 surface 的已投影消息缓存，使界面与模型下一次读取拿到编辑后的新内容。 */
+function clearProjectedMessagesCache(session) {
+  try {
+    const cache = session.surfaceManager?._state?.projectedMessages
+    if (cache instanceof Map) cache.clear()
+  } catch { /* 忽略 */ }
 }
 
 /**
@@ -329,8 +375,8 @@ async function removeSessionData(ctx, session, file) {
   // ① 运行中的 agent 绝不强拆
   try {
     const agent = ctx.get?.('agents')?.get?.(id)
-    if (agent !== undefined && agent !== null && agent.status === 'running') {
-      return { ok: false, reason: '会话仍在运行，稍后再删', notes }
+    if (isAgentBusy(agent)) {
+      return { ok: false, reason: '会话仍在运行或维护中，稍后再删', notes }
     }
   } catch { /* 忽略 */ }
 
@@ -392,6 +438,20 @@ async function removeSessionData(ctx, session, file) {
     notes.push('projectionCache')
   } catch { /* 忽略 */ }
 
+  // ⑤b 会话刚被 detach：session/disposed 触发的写回与持久化收尾是异步的。
+  //     先等它们落定，否则我们删完目录之后收尾流程还把日志写成空壳、或把缓存 put 排在 delete 后面。
+  try {
+    const persistence = ctx.get?.('sessionPersistence') ?? ctx.sessionPersistence
+    const closing = persistence?.tracker?.closeCompletion?.(id)
+    if (closing !== undefined && typeof closing.then === 'function') await closing
+  } catch { /* 忽略 */ }
+  try {
+    const cache = ctx.get?.('sessionProjectionCache')
+    cache?.markClean?.(session)
+    cache?.dirty?.delete?.(session)
+    await cache?.table?.delete?.(id)
+  } catch { /* 忽略 */ }
+
   // ⑥ 删日志目录（日志 + 锁文件）
   let logDir = typeof file === 'string' && file !== '' ? path.dirname(file) : undefined
   if (logDir === undefined) {
@@ -434,45 +494,183 @@ async function removeSessionData(ctx, session, file) {
   return { ok: true, notes }
 }
 
+/** 仅用于删除会话：等待正在运行的 agent 停下来；超时返回 false。 */
+function waitAgentIdle(agent, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false
+    let timer
+    const finish = (value) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      resolve(value)
+    }
+    timer = setTimeout(() => finish(false), timeoutMs)
+    try {
+      Promise.resolve(agent.whenIdle?.()).then(() => finish(true), () => finish(false))
+    } catch {
+      finish(false)
+    }
+  })
+}
+
+/** 会话 id 只允许安全的文件名字符；任何路径分隔符、.. 都直接拒绝。 */
+function isSafeSessionId(id) {
+  return typeof id === 'string'
+    && id !== ''
+    && id.length <= 200
+    && /^[A-Za-z0-9._-]+$/.test(id)
+    && id !== '.'
+    && id !== '..'
+    && !id.includes('..')
+}
+
 /**
- * 关闭旧写句柄并用新日志长度重开一个。
+ * 冷会话（未打开、不在运行时）的彻底删除。
  *
- * 句柄里记着 cursor / observedLength（旧的事件条数）。原地删短之后不换句柄，
- * 下一次追加会被判定为「日志缩水」而失败。所以这里必须换一个新的。
+ * 没有 session/disposed 可发，所以直接处理落盘的东西：
+ *   ① 日志目录（目录名必须就是会话 id，否则只删日志文件本身）
+ *   ② 投影缓存记录
+ *   ③ 工作区成员、归档、置顶
+ *   ④ 本插件自己的规则文件
+ *   ⑤ 发 api-session/removed 让已连接的客户端立刻摘掉这一行
  */
-async function rebindWriter(ctx, session, eventCount) {
+async function removeColdSessionData(ctx, id, file) {
+  const notes = []
+  const persistence = ctx.get?.('sessionPersistence') ?? ctx.sessionPersistence
+
+  // 先确认后端里确实有落盘产物（不能只靠内存里的 pending 记录）。
+  let onDisk = file
+  if (typeof onDisk !== 'string' || onDisk === '') {
+    try {
+      const listed = await persistence?.list?.()
+      const hit = Array.isArray(listed) ? listed.find(item => item?.header?.id === id) : undefined
+      if (typeof hit?.location?.path === 'string') onDisk = hit.location.path
+    } catch { /* 忽略 */ }
+  }
+  if (typeof onDisk !== 'string' || onDisk === '') {
+    return { ok: false, error: { code: 'NOT_FOUND', message: '找不到这个会话的存储文件' } }
+  }
+
+  {
+    const logDir = path.dirname(onDisk)
+    const base = path.basename(logDir)
+    try {
+      if (base === id || base === `session-${id}`) {
+        fs.rmSync(logDir, { recursive: true, force: true })
+        notes.push('sessionDir')
+      } else {
+        fs.rmSync(onDisk, { force: true })
+        notes.push('logFile')
+      }
+    } catch (error) {
+      return { ok: false, error: { code: 'IO', message: `删除会话日志失败: ${String(error?.message ?? error)}` } }
+    }
+  }
+
+  // 持久化后端的内存台账：丢掉可能残留的 pending / cold-log 记忆。
+  try {
+    const tracker = persistence?.tracker
+    const pendingMap = tracker?.pending
+    if (pendingMap instanceof Map) pendingMap.delete(id)
+    const writers = tracker?.writers
+    if (writers instanceof Map) writers.delete(id)
+    persistence?.coldLogMemo?.delete?.(id)
+  } catch { /* 忽略 */ }
+
+  try {
+    const cache = ctx.get?.('sessionProjectionCache')
+    await cache?.table?.delete?.(id)
+    notes.push('projectionCache')
+  } catch { /* 忽略 */ }
+
+  try {
+    const registry = ctx.get?.('workspaceRegistry')
+    for (const workspace of registry?.list?.() ?? []) {
+      if (Array.isArray(workspace.sessionIds) && workspace.sessionIds.includes(id)) {
+        await workspace.detachSession?.(id)
+        notes.push('workspace.detach')
+      }
+    }
+    await registry?.unarchiveSession?.(id)
+    await registry?.unpinSession?.(id)
+  } catch { /* 忽略 */ }
+
+  try {
+    fs.rmSync(storePath(id), { force: true })
+    notes.push('rules')
+  } catch { /* 忽略 */ }
+
+  try {
+    ctx.emit?.('api-session/removed', id)
+  } catch { /* 忽略 */ }
+
+  return { ok: true, notes }
+}
+
+/** 只在 tracker.writers 里仍是旧句柄（或已无条目）时才释放 claim，绝不误删新句柄的租约。 */
+function releaseClosedHandleClaim(tracker, sessionId, oldHandle) {
+  try {
+    if (!tracker) return
+    if (tracker.writers instanceof Map) {
+      if (tracker.writers.get(sessionId) === oldHandle || !tracker.writers.has(sessionId)) {
+        tracker.releaseClaim?.(sessionId)
+      }
+      return
+    }
+    tracker.releaseClaim?.(sessionId)
+  } catch { /* 忽略 */ }
+}
+
+/**
+ * 用新日志长度重开写句柄（有限重试，失败如实上报，绝不假报成功）。
+ * 句柄里记着 cursor（旧的事件条数），原地删短之后不换句柄会触发「日志缩水」或写不进去。
+ *
+ * @param {boolean} alreadyClosed 调用方是否已经关闭过 oldHandle
+ */
+async function rebindWriter(ctx, session, eventCount, alreadyClosed = false) {
   const persistence = ctx.get?.('sessionPersistence')
   if (persistence === undefined || persistence === null) {
-    return { rebound: false, reason: '没有持久化后端' }
+    return { rebound: false, hadHandle: false, reason: '没有持久化后端' }
   }
   const data = session.data
   const oldHandle = data?.handle
 
   // 本来就没有写句柄的会话（只读打开）不该因为我们而多出一个写租约
   if (oldHandle === undefined || oldHandle === null) {
-    return { rebound: false, reason: '会话没有写句柄' }
+    return { rebound: false, hadHandle: false, reason: '会话原本没有写句柄' }
   }
 
-  try { await oldHandle.close?.() } catch { /* 已经关了也无所谓 */ }
-
-  // 旧句柄关闭后 tracker 里的占位可能还在，先放掉再 claim
-  try { persistence.tracker?.releaseClaim?.(session.id) } catch { /* 忽略 */ }
-
-  let handle
-  try {
-    handle = await persistence.open(session.id, 'write')
-  } catch (error) {
-    return { rebound: false, reason: String(error?.message ?? error) }
+  if (!alreadyClosed) {
+    try { await oldHandle.close?.() } catch (error) {
+      return { rebound: false, hadHandle: true, reason: `关闭旧句柄失败: ${String(error?.message ?? error)}` }
+    }
   }
+  releaseClosedHandleClaim(persistence.tracker, session.id, oldHandle)
 
-  try {
-    data.handle = handle
-    data.storedCount = eventCount
-    data.closing = undefined
-  } catch (error) {
-    return { rebound: false, reason: `句柄已重开但绑定失败: ${String(error?.message ?? error)}` }
+  const delays = [0, 60, 180]
+  let lastReason = 'unknown'
+  for (const delay of delays) {
+    if (delay > 0) await sleep(delay)
+    try {
+      const closing = persistence.tracker?.closeCompletion?.(session.id)
+      if (closing && typeof closing.then === 'function') await closing
+    } catch { /* 忽略 */ }
+    try {
+      const handle = await persistence.open(session.id, 'write')
+      try {
+        data.handle = handle
+        data.storedCount = eventCount
+        data.closing = undefined
+      } catch (error) {
+        return { rebound: false, hadHandle: true, reason: `句柄已重开但绑定失败: ${String(error?.message ?? error)}` }
+      }
+      return { rebound: true, hadHandle: true }
+    } catch (error) {
+      lastReason = String(error?.message ?? error)
+    }
   }
-  return { rebound: true }
+  return { rebound: false, hadHandle: true, reason: lastReason }
 }
 
 // ---------- 视图补丁 ----------
@@ -487,12 +685,15 @@ async function rebindWriter(ctx, session, eventCount) {
  *     才挂上的（缓存里已经有未过滤的副本），这一层也能兜住。
  * @returns {boolean} 本次是否真的挂上了（已挂过返回 false）
  */
-function patchSession(session) {
+function patchSession(session, ctx) {
   if (patched.has(session)) return false
-  tableOf(session)
+  const table = tableOf(session)
   patched.add(session)
-  // 可能已经有旧的派生缓存，先清掉，让规则从下一次调用开始生效
+  // 重开的会话从磁盘载入的是原文：按已保存的 edit 规则在内存覆盖一次，让界面与模型都看到新内容
+  overlayEditRulesInMemory(session, table)
   resetDerivedCache(session)
+  clearProjectedMessagesCache(session)
+  if (ctx) invalidateProjectionCells(ctx, session)
 
   const proto = Object.getPrototypeOf(session)
   const originalMessages = proto.deriveMessages
@@ -602,101 +803,75 @@ function rebuildEvent(event, content) {
   return { ...event, data: { ...event.data, message: { ...event.data.message, content } } }
 }
 
-// ---------- 磁盘：原子替换一行 ----------
+// ---------- 内存内容覆盖与磁盘原文读取 ----------
 
-function readFrames(file) {
-  const buf = fs.readFileSync(file)
-  const offsets = []
-  for (let i = buf.indexOf(ZSTD_MAGIC, 0); i !== -1; i = buf.indexOf(ZSTD_MAGIC, i + 4)) offsets.push(i)
-  const frames = []
-  for (let k = 0; k < offsets.length; k++) {
-    const start = offsets[k]
-    const end = k + 1 < offsets.length ? offsets[k + 1] : buf.length
-    const text = zlib.zstdDecompressSync(buf.subarray(start, end)).toString('utf8')
-    const rows = text.split('\n')
-    const trailing = rows.at(-1) === ''
-    if (trailing) rows.pop()
-    frames.push({ rows, trailing })
-  }
-  return { frames }
+function rawContentOfEvent(event) {
+  return event?.type === 'user/message' ? event.data?.content : event?.data?.message?.content
 }
 
-/**
- * 把 seq 对应的事件替换成 newEvent，其余行保持原字节。
- * @returns {{ ok: true, bytes: number } | { ok: false, reason: string }}
- */
-function rewriteEvent(file, seq, newEvent) {
-  let decoded
+function eventArraysOf(session) {
+  const out = []
+  if (Array.isArray(session.log)) out.push(session.log)
   try {
-    decoded = readFrames(file)
-  } catch (error) {
-    return { ok: false, reason: `解压失败: ${String(error?.message ?? error)}` }
-  }
-  const { frames } = decoded
-  if (frames[0]?.rows.length !== 1) return { ok: false, reason: '首帧不是恰好一行 header' }
+    const dataEvents = session.data?.events
+    if (Array.isArray(dataEvents) && dataEvents !== session.log) out.push(dataEvents)
+  } catch { /* 忽略 */ }
+  return out
+}
 
-  let cursor = 0
-  let found = false
-  let total = 0
-  for (const frame of frames) {
-    const nextRows = []
-    for (const row of frame.rows) {
-      if (!row) { nextRows.push(row); continue }
-      let event
-      try { event = JSON.parse(row) } catch { return { ok: false, reason: '存在无法解析的行' } }
-      if (event.type === 'session') { nextRows.push(row); continue }
-      if (event.seq !== cursor) return { ok: false, reason: `seq 不连续（期望 ${cursor}，得到 ${event.seq}）` }
-      cursor += 1
-      total += 1
-      if (event.seq === seq) {
-        if (event.type !== newEvent.type) return { ok: false, reason: '事件类型不匹配' }
-        nextRows.push(JSON.stringify(newEvent))
-        found = true
-      } else {
-        nextRows.push(row)
-      }
+/** 按当前 edit 规则把内容覆盖到会话内存事件数组（不改磁盘、不改 seq/类型）。 */
+function overlayEditRulesInMemory(session, table) {
+  if (!(table instanceof Map)) return
+  let hasEdit = false
+  for (const rule of table.values()) if (rule?.kind === 'edit') { hasEdit = true; break }
+  if (!hasEdit) return
+  for (const arr of eventArraysOf(session)) {
+    for (let i = 0; i < arr.length; i++) {
+      const ev = arr[i]
+      if (ev === null || typeof ev !== 'object') continue
+      const id = messageIdOf(ev)
+      if (id === undefined) continue
+      const rule = table.get(id)
+      if (rule?.kind !== 'edit') continue
+      if (rawContentOfEvent(ev) === rule.content) continue
+      arr[i] = rebuildEvent(ev, rule.content)
     }
-    frame.nextRows = nextRows
   }
-  if (!found) return { ok: false, reason: `找不到 seq=${seq}` }
+}
 
-  const chunks = frames.map(frame => zlib.zstdCompressSync(
-    Buffer.from(frame.nextRows.join('\n') + (frame.trailing ? '\n' : ''), 'utf8'),
-  ))
-  const out = Buffer.concat(chunks)
+/** 把指定 messageId 的内存事件内容恢复为给定内容。 */
+function restoreInMemoryContents(session, idsSet, contentById) {
+  for (const arr of eventArraysOf(session)) {
+    for (let i = 0; i < arr.length; i++) {
+      const ev = arr[i]
+      if (ev === null || typeof ev !== 'object') continue
+      const id = messageIdOf(ev)
+      if (id === undefined || !idsSet.has(id) || !contentById.has(id)) continue
+      const content = contentById.get(id)
+      if (rawContentOfEvent(ev) === content) continue
+      arr[i] = rebuildEvent(ev, content)
+    }
+  }
+}
 
-  const dir = path.dirname(file)
-  const tmp = path.join(dir, `.ctx-editor-${process.pid}-${Date.now()}.tmp`)
+/** 从当前磁盘日志文件读取原始消息内容（messageId -> content，首个出现的为准）。 */
+function diskOriginalContents(file) {
+  const map = new Map()
+  if (typeof file !== 'string' || file === '') return map
   try {
-    fs.writeFileSync(tmp, out)
-
-    const check = readFrames(tmp)
-    if (check.frames.length !== frames.length) throw new Error('帧数不一致')
-    if (check.frames[0].rows.length !== 1) throw new Error('首帧行数不是 1')
-    let c = 0
-    let hit = null
-    for (const frame of check.frames) {
+    const frames = decodeFrames(file)
+    for (const frame of frames) {
       for (const row of frame.rows) {
         if (!row) continue
-        const event = JSON.parse(row)
-        if (event.type === 'session') continue
-        if (event.seq !== c) throw new Error(`复验 seq 不连续（期望 ${c}，得到 ${event.seq}）`)
-        c += 1
-        if (event.seq === seq) hit = event
+        let ev
+        try { ev = JSON.parse(row) } catch { continue }
+        if (!ev || ev.type === 'session') continue
+        const id = messageIdOf(ev)
+        if (id !== undefined && !map.has(id)) map.set(id, rawContentOfEvent(ev))
       }
     }
-    if (c !== total) throw new Error(`复验事件数不一致（${c} vs ${total}）`)
-    if (hit === null) throw new Error('复验找不到目标事件')
-    const got = JSON.stringify(hit.data?.content ?? hit.data?.message?.content ?? null)
-    const want = JSON.stringify(newEvent.data?.content ?? newEvent.data?.message?.content ?? null)
-    if (got !== want) throw new Error('复验内容不一致')
-
-    fs.renameSync(tmp, file)
-    return { ok: true, bytes: out.length }
-  } catch (error) {
-    try { if (fs.existsSync(tmp)) fs.unlinkSync(tmp) } catch { /* 忽略 */ }
-    return { ok: false, reason: String(error?.message ?? error) }
-  }
+  } catch { /* 读不到就用规则里的 originalContent */ }
+  return map
 }
 
 // ---------- 对外操作 ----------
@@ -713,7 +888,7 @@ function editorFor(ctx) {
     let sessions = []
     try { sessions = ctx.sessions.list?.() ?? [] } catch { sessions = [] }
     for (const session of sessions) {
-      try { if (patchSession(session)) attached += 1 } catch { /* 单个会话失败不影响其他 */ }
+      try { if (patchSession(session, ctx)) attached += 1 } catch { /* 单个会话失败不影响其他 */ }
     }
     return attached
   }
@@ -722,7 +897,7 @@ function editorFor(ctx) {
     sweep()
     const session = ctx.sessions.get(sessionId)
     if (session === undefined) return undefined
-    patchSession(session)
+    patchSession(session, ctx)
     return session
   }
 
@@ -745,16 +920,28 @@ function editorFor(ctx) {
     return undefined
   }
 
-  /** 会话是否空闲到可以安全改写磁盘：没有打开的 turn。 */
-  function idleForDisk(session) {
+  /**
+   * 返回非空闲原因（字符串）；空闲可安全删除时返回 null。
+   * 除 status 外还看 phase.kind（维护 maintenance 也算忙）以及未闭合的 turn / compaction。
+   */
+  function busyReason(session) {
+    try {
+      const agent = ctx.get?.('agents')?.get?.(session.id)
+      if (isAgentBusy(agent)) return '这个会话的 agent 正在运行或维护中，等它停下来再删'
+    } catch { /* 拿不到 agent 时继续看日志边界 */ }
     let events = []
-    try { events = session.snapshotEvents?.() ?? [] } catch { return false }
-    let open = false
+    try { events = session.snapshotEvents?.() ?? [] } catch { return '读取会话事件失败' }
+    let openTurn = false
+    const openCompactions = new Set()
     for (const event of events) {
-      if (event.type === 'turn/start') open = true
-      else if (event.type === 'turn/end') open = false
+      if (event.type === 'turn/start') openTurn = true
+      else if (event.type === 'turn/end') openTurn = false
+      else if (event.type === 'compaction/start' && typeof event.data?.compactionId === 'string') openCompactions.add(event.data.compactionId)
+      else if (event.type === 'compaction/end' && typeof event.data?.compactionId === 'string') openCompactions.delete(event.data.compactionId)
     }
-    return !open
+    if (openTurn) return '会话正在运行（有打开的轮次），等它停下来再删'
+    if (openCompactions.size > 0) return '会话正在压缩上下文（compaction 进行中），稍后再删'
+    return null
   }
 
   /** 取会话的磁盘文件路径（走持久化的 stat，返回 location.path）。 */
@@ -831,73 +1018,134 @@ function editorFor(ctx) {
     },
 
     async edit(sessionId, messageId, text) {
-      const session = live(sessionId)
-      if (session === undefined) return { ok: false, error: { code: 'NO_SESSION', message: '会话未打开' } }
+      return withSessionLock(sessionId, async () => {
+        const session = live(sessionId)
+        if (session === undefined) return { ok: false, error: { code: 'NO_SESSION', message: '会话未打开' } }
+        if (typeof text !== 'string') return { ok: false, error: { code: 'BAD_TEXT', message: '修改内容必须是字符串' } }
 
-      const entry = findEntry(session, messageId)
-      if (entry === undefined) return { ok: false, error: { code: 'NOT_FOUND', message: '找不到这条消息' } }
-      const role = roleOf(entry.event)
-      if (role === 'system') return { ok: false, error: { code: 'PROTECTED_HEAD', message: '系统提示词不可编辑' } }
-      if (role === 'tool') return { ok: false, error: { code: 'NOT_EDITABLE', message: '工具返回的内容不支持编辑' } }
+        const entry = findEntry(session, messageId)
+        if (entry === undefined) return { ok: false, error: { code: 'NOT_FOUND', message: '找不到这条消息' } }
+        const role = roleOf(entry.event)
+        if (role === 'system') return { ok: false, error: { code: 'PROTECTED_HEAD', message: '系统提示词不可编辑' } }
+        if (role === 'tool') return { ok: false, error: { code: 'NOT_EDITABLE', message: '工具返回的内容不支持编辑' } }
 
-      // ---------- ① 内存：原地换内容 ----------
-      const content = rebuildContent(entry.message, text)
-      const replacement = rebuildEvent(entry.event, content)
-      try {
-        if (!Array.isArray(session.log)) throw new Error('log 不是数组')
-        session.log[entry.seq] = replacement
-        // DSH 0.3：session.data.events 是 Host 读事件、发给客户端和刷盘的来源，
-        // 必须同步替换，否则刷新后界面又会变回旧内容。
-        const dataEvents = session.data?.events
-        if (Array.isArray(dataEvents)) dataEvents[entry.seq] = replacement
-      } catch (error) {
-        return { ok: false, error: { code: 'MEMORY_REWRITE_FAILED', message: String(error?.message ?? error) } }
-      }
-      resetDerivedCache(session)
-
-      // 规则里也记一份（磁盘写失败时，重启后仍能看到修改）
-      const nextTable = new Map(tableOf(session))
-      nextTable.set(messageId, { kind: 'edit', content })
-      commitRules(session, nextTable)
-
-      // ---------- ② 磁盘：原子替换 ----------
-      let disk = { status: 'skipped', reason: '会话正忙（有打开的 turn），稍后可重试' }
-      if (idleForDisk(session)) {
-        const file = await fileOf(session)
-        if (file === undefined) {
-          disk = { status: 'skipped', reason: '找不到会话文件（可能尚未落盘）' }
-        } else {
-          try { await ctx.sessions.flush?.(session) } catch { /* 继续 */ }
-          const result = rewriteEvent(file, entry.seq, replacement)
-          disk = result.ok
-            ? { status: 'written', bytes: result.bytes }
-            : { status: 'failed', reason: result.reason }
+        const content = rebuildContent(entry.message, text)
+        const textOnlyEmpty = content.every(b => b?.type === 'text') && editableTextOf({ content }).trim() === ''
+        if (content.length === 0 || textOnlyEmpty) {
+          return { ok: false, error: { code: 'EMPTY_TEXT', message: '修改后的文本不能为空（空消息会被模型接口拒绝）' } }
         }
-      }
 
-      return { ok: true, value: { applied: 'memory', disk, text, seq: entry.seq } }
+        const table = tableOf(session)
+        const prevRule = table.get(messageId)
+        const originalContent = prevRule?.kind === 'edit' && Array.isArray(prevRule.originalContent)
+          ? prevRule.originalContent
+          : cloneContent(rawContentOfEvent(entry.event) ?? content)
+
+        const nextTable = new Map(table)
+        nextTable.set(messageId, { kind: 'edit', content, originalContent })
+
+        // 先写规则文件；失败则内存完全不动
+        try { commitRules(session, nextTable) } catch (error) {
+          return { ok: false, error: { code: 'RULES_WRITE_FAILED', message: `写入编辑规则失败，未做任何修改：${String(error?.message ?? error)}` } }
+        }
+
+        // 再覆盖内存事件内容（磁盘原文文件保持不变）
+        overlayEditRulesInMemory(session, new Map([[messageId, { kind: 'edit', content }]]))
+        resetDerivedCache(session)
+        clearProjectedMessagesCache(session)
+        invalidateProjectionCells(ctx, session)
+
+        return {
+          ok: true,
+          value: {
+            applied: 'memory',
+            disk: { status: 'kept-original', reason: '原始日志文件未改动，可随时还原' },
+            text,
+            seq: entry.seq,
+            messageId,
+          },
+        }
+      })
     },
 
-    setHidden(sessionId, messageId, hidden) {
-      const session = live(sessionId)
-      if (session === undefined) return { ok: false, error: { code: 'NO_SESSION', message: '会话未打开' } }
-      const entry = findEntry(session, messageId)
-      if (entry === undefined) return { ok: false, error: { code: 'NOT_FOUND', message: '找不到这条消息' } }
-      if (roleOf(entry.event) === 'system') return { ok: false, error: { code: 'PROTECTED_HEAD', message: '系统提示词不可隐藏' } }
+    async setHidden(sessionId, messageId, hidden) {
+      return withSessionLock(sessionId, async () => {
+        const session = live(sessionId)
+        if (session === undefined) return { ok: false, error: { code: 'NO_SESSION', message: '会话未打开' } }
+        const entry = findEntry(session, messageId)
+        if (entry === undefined) return { ok: false, error: { code: 'NOT_FOUND', message: '找不到这条消息' } }
+        if (roleOf(entry.event) === 'system') return { ok: false, error: { code: 'PROTECTED_HEAD', message: '系统提示词不可隐藏' } }
 
-      const next = new Map(tableOf(session))
-      if (hidden) next.set(messageId, { kind: 'hide' })
-      else next.delete(messageId)
-      commitRules(session, next)
-      return { ok: true, value: { hidden } }
+        const oldRule = tableOf(session).get(messageId)
+        const next = new Map(tableOf(session))
+        if (hidden) next.set(messageId, { kind: 'hide' })
+        else next.delete(messageId)
+        try { commitRules(session, next) } catch (error) {
+          return { ok: false, error: { code: 'RULES_WRITE_FAILED', message: `写入规则失败：${String(error?.message ?? error)}` } }
+        }
+        // 若之前是编辑规则被隐藏/取消隐藏覆盖掉，把内存内容恢复为原文，避免孤儿内存改动
+        if (oldRule?.kind === 'edit') {
+          const contentMap = new Map()
+          const original = Array.isArray(oldRule.originalContent)
+            ? oldRule.originalContent
+            : diskOriginalContents(await fileOf(session)).get(messageId)
+          if (Array.isArray(original)) contentMap.set(messageId, original)
+          restoreInMemoryContents(session, new Set([messageId]), contentMap)
+          resetDerivedCache(session)
+          clearProjectedMessagesCache(session)
+          invalidateProjectionCells(ctx, session)
+        }
+        return { ok: true, value: { hidden } }
+      })
     },
 
-    reset(sessionId) {
-      const session = live(sessionId)
-      if (session === undefined) return { ok: false, error: { code: 'NO_SESSION', message: '会话未打开' } }
-      const cleared = tableOf(session).size
-      commitRules(session, new Map())
-      return { ok: true, value: { cleared } }
+    async reset(sessionId, messageId) {
+      return withSessionLock(sessionId, async () => {
+        const session = live(sessionId)
+        if (session === undefined) return { ok: false, error: { code: 'NO_SESSION', message: '会话未打开' } }
+
+        const table = tableOf(session)
+        const file = await fileOf(session)
+        const diskMap = diskOriginalContents(file)
+
+        if (messageId !== undefined && messageId !== null) {
+          const id = String(messageId)
+          const rule = table.get(id)
+          if (rule === undefined) return { ok: false, error: { code: 'NOT_EDITED', message: '这条消息没有可还原的修改' } }
+          const next = new Map(table)
+          next.delete(id)
+          try { commitRules(session, next) } catch (error) {
+            return { ok: false, error: { code: 'RULES_WRITE_FAILED', message: `写入规则失败，未改动：${String(error?.message ?? error)}` } }
+          }
+          const contentMap = new Map()
+          const original = rule.kind === 'edit' && Array.isArray(rule.originalContent)
+            ? rule.originalContent
+            : diskMap.get(id)
+          if (Array.isArray(original)) contentMap.set(id, original)
+          restoreInMemoryContents(session, new Set([id]), contentMap)
+          resetDerivedCache(session)
+          clearProjectedMessagesCache(session)
+          invalidateProjectionCells(ctx, session)
+          return { ok: true, value: { cleared: 1, messageId: id, applied: 'memory' } }
+        }
+
+        const cleared = table.size
+        try { commitRules(session, new Map()) } catch (error) {
+          return { ok: false, error: { code: 'RULES_WRITE_FAILED', message: `写入规则失败，未改动：${String(error?.message ?? error)}` } }
+        }
+        // 把所有内存中被编辑过的内容恢复为磁盘原文（或规则记录的原文）
+        const restoreMap = new Map(diskMap)
+        for (const [id, rule] of table) {
+          if (!restoreMap.has(id) && rule.kind === 'edit' && Array.isArray(rule.originalContent)) {
+            restoreMap.set(id, rule.originalContent)
+          }
+        }
+        restoreInMemoryContents(session, new Set(restoreMap.keys()), restoreMap)
+        resetDerivedCache(session)
+        clearProjectedMessagesCache(session)
+        invalidateProjectionCells(ctx, session)
+        return { ok: true, value: { cleared, applied: 'memory' } }
+      })
     },
 
     /** 列出当前日志里的轮次区间，供前端渲染「删除本轮」。 */
@@ -963,20 +1211,20 @@ function editorFor(ctx) {
       const session = live(sessionId)
       if (session === undefined) return { ok: false, error: { code: 'NO_SESSION', message: '会话未打开' } }
 
-      // 会话正忙时绝不碰：打开着的 turn 会让磁盘和内存永久错位
-      if (!idleForDisk(session)) {
-        return { ok: false, error: { code: 'BUSY', message: '会话正在运行（有打开的轮次），等它停下来再删' } }
-      }
-      try {
-        const agents = ctx.get?.('agents')
-        const agent = agents?.get?.(session.id)
-        if (agent !== undefined && agent !== null && agent.status === 'running') {
-          return { ok: false, error: { code: 'BUSY', message: '这个会话的 agent 正在跑，等它停下来再删' } }
-        }
-      } catch { /* 拿不到 agent 就按空闲处理 */ }
+      // 会话正忙时绝不碰：包括 phase.kind='maintenance' 维护与 compaction 进行中
+      const busyBefore = busyReason(session)
+      if (busyBefore !== null) return { ok: false, error: { code: 'BUSY', message: busyBefore } }
 
-      // 先把内存里还没落盘的事件刷完，否则磁盘上的日志比内存短
-      try { await ctx.sessions.flush?.(session) } catch { /* 继续，后面还会校验 */ }
+      // 先把内存里还没落盘的事件刷完；刷盘失败绝不覆盖磁盘
+      try {
+        await ctx.sessions.flush?.(session)
+      } catch (error) {
+        return { ok: false, error: { code: 'FLUSH_FAILED', message: `刷盘失败，已中止删除以保护未落盘数据：${String(error?.message ?? error)}` } }
+      }
+
+      // await 之后重新检查忙碌状态（flush 期间可能开始了新一轮或维护）
+      const busyAfter = busyReason(session)
+      if (busyAfter !== null) return { ok: false, error: { code: 'BUSY', message: busyAfter } }
 
       let events = []
       try { events = session.snapshotEvents?.() ?? [] } catch { events = [] }
@@ -992,30 +1240,55 @@ function editorFor(ctx) {
       // ---------- ① 磁盘 ----------
       const file = await fileOf(session)
       if (file === undefined) {
-        return { ok: false, error: { code: 'NO_FILE', message: '找不到会话文件，无法改写磁盘' } }
+        return { ok: false, error: { code: 'NO_FILE', message: '找不到会话的 JSONL 日志文件（非文件存储后端不支持改写磁盘）' } }
       }
-      // 落盘前关掉旧写句柄，避免它在 rename 后才写进来
+
+      // 磁盘日志必须保留原文：被编辑过的消息写回磁盘前换成磁盘原文 / originalContent
+      let diskEvents = plan.events
+      try {
+        const table = tableOf(session)
+        const diskMap = diskOriginalContents(file)
+        if ([...table.values()].some(rule => rule.kind === 'edit')) {
+          diskEvents = plan.events.map(event => {
+            const id = messageIdOf(event)
+            if (id === undefined) return event
+            const rule = table.get(id)
+            if (rule?.kind !== 'edit') return event
+            const original = diskMap.get(id) ?? rule.originalContent
+            return Array.isArray(original) ? rebuildEvent(event, original) : event
+          })
+        }
+      } catch { /* 退化为原数组（正常路径不会走这里） */ }
+
+      // 落盘前关掉旧写句柄，避免它在 rename 后才写进来；关失败绝不继续写盘
       const persistence = ctx.get?.('sessionPersistence')
       const oldHandle = session.data?.handle
       let closedOld = false
       if (oldHandle !== undefined && oldHandle !== null) {
-        try { await oldHandle.close?.(); closedOld = true } catch { /* 忽略 */ }
+        try {
+          await oldHandle.close?.()
+          closedOld = true
+        } catch (error) {
+          return { ok: false, error: { code: 'HANDLE_CLOSE_FAILED', message: `关闭旧写句柄失败，已中止写入（磁盘与内存均未改动）：${String(error?.message ?? error)}` } }
+        }
+        releaseClosedHandleClaim(persistence?.tracker, session.id, oldHandle)
       }
-      try { persistence?.tracker?.releaseClaim?.(session.id) } catch { /* 忽略 */ }
 
-      const written = rewriteLogFile(file, plan.events, { expectBefore: events.length })
+      const written = rewriteLogFile(file, diskEvents, { expectBefore: events.length })
       if (written.ok !== true) {
-        // 磁盘没写成 → 内存一点没动，重开句柄恢复原状
-        try { await rebindWriter(ctx, session, events.length) } catch { /* 忽略 */ }
-        return { ok: false, error: { code: 'DISK_FAILED', message: `写磁盘失败：${written.reason}` } }
+        // 磁盘没写成 → 内存一点没动，尽力恢复原写句柄
+        if (closedOld) {
+          try { await rebindWriter(ctx, session, events.length, true) } catch { /* 尽力恢复 */ }
+        }
+        return { ok: false, error: { code: 'DISK_FAILED', message: `写磁盘失败（内存未改动）：${written.reason}` } }
       }
 
-      // ---------- ② 内存 ----------
+      // ---------- ② 内存（保留编辑后的内容） ----------
       const frozen = Object.freeze(plan.events.map(event => Object.freeze(event)))
       try {
-        refillEvents(session.log, frozen)
+        if (Array.isArray(session.log)) refillEvents(session.log, frozen)
         const dataEvents = session.data?.events
-        if (Array.isArray(dataEvents)) refillEvents(dataEvents, frozen)
+        if (Array.isArray(dataEvents) && dataEvents !== session.log) refillEvents(dataEvents, frozen)
         if (session.data !== undefined && session.data !== null) session.data.eventsSnapshot = undefined
         session.firstLiveSeq = frozen.length
         session.firstLifecycleSeq = frozen.length
@@ -1042,13 +1315,30 @@ function editorFor(ctx) {
       const cleared = resetSessionCaches(ctx, session)
       const agentNotes = syncAgent(ctx, session, frozen)
 
-      // ---------- ④ 重新绑定写句柄 ----------
-      const rebound = await rebindWriter(ctx, session, frozen.length)
+      // ---------- ④ 重新绑定写句柄（失败绝不假报成功） ----------
+      const rebound = closedOld
+        ? await rebindWriter(ctx, session, frozen.length, true)
+        : { rebound: false, hadHandle: false, reason: '会话原本没有写句柄' }
 
       // ---------- ⑤ 清掉磁盘上的投影检查点 ----------
-      // 它保存的是删除前折出的 turnOutline / 标题摘要，不删就留旧内容
       let projectionCache = []
       try { projectionCache = await dropProjectionCache(ctx, session.id, file) } catch { /* 忽略 */ }
+
+      if (rebound.hadHandle === true && rebound.rebound !== true) {
+        return {
+          ok: false,
+          error: {
+            code: 'WRITER_REBIND_FAILED',
+            message: `日志已改写，但恢复会话写句柄失败（${String(rebound.reason ?? '未知原因')}）。后续消息可能无法写入磁盘，请重启 DSH 后再继续。`,
+          },
+          value: {
+            deletedEvents: plan.deletedSeqs.length,
+            remainingEvents: frozen.length,
+            bytes: written.bytes,
+            writer: rebound,
+          },
+        }
+      }
 
       return {
         ok: true,
@@ -1086,79 +1376,182 @@ function editorFor(ctx) {
      * @param {number[]} turns 轮次号（从 1 开始）
      */
     async deleteTurns(sessionId, turns, options = {}) {
-      const wanted = (Array.isArray(turns) ? turns : []).map(Number)
-      if (wanted.length === 0) return { ok: false, error: { code: 'EMPTY', message: '没有指定要删除的轮次' } }
-      const purge = options?.purge === true
-      let remainingTurns = null
-      const result = await this.commitDeletionAndMaybeRemove(sessionId, events => {
-        const plan = purge ? planPurgeDeletion(events, wanted) : planTurnDeletion(events, wanted)
-        if (plan.ok === true) remainingTurns = plan.turnMap.size
-        return plan
+      return withSessionLock(sessionId, async () => {
+        const wanted = (Array.isArray(turns) ? turns : []).map(Number)
+        const targetSeqs = Array.isArray(options?.targetSeqs) ? options.targetSeqs.map(Number) : []
+        if (wanted.length === 0 && targetSeqs.length === 0) return { ok: false, error: { code: 'EMPTY', message: '没有指定要删除的轮次' } }
+        const purge = options?.purge === true
+        let remainingTurns = null
+        let resolvedTurns = wanted
+        const result = await this.commitDeletionAndMaybeRemove(sessionId, events => {
+          let list = wanted
+          if (targetSeqs.length > 0) {
+            const resolved = turnsAtSeqs(events, targetSeqs)
+            if (resolved.ok !== true) return resolved
+            list = resolved.turns
+          }
+          const plan = purge ? planPurgeDeletion(events, list) : planTurnDeletion(events, list)
+          if (plan.ok === true) { resolvedTurns = list; remainingTurns = plan.turnMap.size }
+          return plan
+        })
+        if (result.ok === true) {
+          result.value.deletedTurns = resolvedTurns
+          result.value.remainingTurns = remainingTurns
+          result.value.purge = purge
+        }
+        return result
       })
-      if (result.ok === true) {
-        result.value.deletedTurns = wanted
-        result.value.remainingTurns = remainingTurns
-        result.value.purge = purge
-      }
-      return result
     },
 
     /**
      * 删除这一轮的思考块 / 回复 / 工具与结果 / 轮次骨架，只保留该轮真人提问。
-     * 提问落到轮次之外（orphan user/message），下一轮模型仍能看到它。
-     * @param {{ turns?: number[], messageIds?: string[] }} target
+     * @param {{ turns?: number[], messageIds?: string[], targetSeqs?: number[] }} target
      */
     async deletePromptOnly(sessionId, target) {
-      const turns = (Array.isArray(target?.turns) ? target.turns : []).map(Number)
-      // 前端传的是助手消息 id：定位它所属的轮次
-      let events = []
-      const session = live(sessionId)
-      if (session !== undefined) {
-        try { events = session.snapshotEvents?.() ?? [] } catch { events = [] }
-      }
-      const wanted = new Set(turns)
-      const { regions } = turnRegions(events)
-      for (const id of target?.messageIds ?? []) {
-        const key = String(id)
-        for (const event of events) {
-          if (messageIdOf(event) !== key) continue
-          const region = regions.find(candidate => event.seq >= candidate.start && event.seq <= candidate.end)
-          if (region !== undefined) wanted.add(region.turn)
+      return withSessionLock(sessionId, async () => {
+        const turns = (Array.isArray(target?.turns) ? target.turns : []).map(Number)
+        const messageIds = Array.isArray(target?.messageIds) ? target.messageIds.map(String) : []
+        const targetSeqs = Array.isArray(target?.targetSeqs) ? target.targetSeqs.map(Number) : []
+        if (turns.length === 0 && messageIds.length === 0 && targetSeqs.length === 0) {
+          return { ok: false, error: { code: 'EMPTY', message: '没有指定要删除的轮次' } }
         }
-      }
-      const list = [...wanted].sort((a, b) => a - b)
-      if (list.length === 0) return { ok: false, error: { code: 'EMPTY', message: '没有指定要删除的轮次' } }
-      let remainingTurns = null
-      const result = await this.commitDeletionAndMaybeRemove(sessionId, logEvents => {
-        const plan = planKeepPromptDeletion(logEvents, list)
-        if (plan.ok === true) remainingTurns = plan.turnMap.size
-        return plan
+        let remainingTurns = null
+        let resolvedList = null
+        const result = await this.commitDeletionAndMaybeRemove(sessionId, logEvents => {
+          // 在锁内、flush 后基于最新日志解析目标轮次（避免 TOCTOU 删错轮）
+          const { regions } = turnRegions(logEvents)
+          const wanted = new Set(turns)
+          for (const seq of targetSeqs) {
+            const resolved = turnsAtSeqs(logEvents, [seq])
+            if (resolved.ok === true) for (const t of resolved.turns) wanted.add(t)
+          }
+          for (const key of messageIds) {
+            for (const event of logEvents) {
+              if (messageIdOf(event) !== key) continue
+              const region = regions.find(candidate => event.seq >= candidate.start && event.seq <= candidate.end)
+              if (region !== undefined) wanted.add(region.turn)
+            }
+          }
+          const list = [...wanted].filter(Number.isFinite).sort((a, b) => a - b)
+          if (list.length === 0) return { ok: false, code: 'EMPTY', reason: '找不到目标消息所在的轮次（可能已删除），请刷新后重试' }
+          const plan = planKeepPromptDeletion(logEvents, list)
+          if (plan.ok === true) { resolvedList = list; remainingTurns = plan.turnMap.size }
+          return plan
+        })
+        if (result.ok === true) {
+          result.value.deletedTurns = resolvedList
+          result.value.remainingTurns = remainingTurns
+          result.value.keepPrompt = true
+        }
+        return result
       })
-      if (result.ok === true) {
-        result.value.deletedTurns = list
-        result.value.remainingTurns = remainingTurns
-        result.value.keepPrompt = true
-      }
-      return result
     },
 
     /**
      * 局部删除：只删某轮的「模型思考块」或「用户信息」，保留轮次骨架。
      * @param {'model'|'user'} kind
-     * @param {{ turns?: number[], messageIds?: string[] }} target
      */
     async deletePartial(sessionId, kind, target) {
-      const options = {
-        kind,
-        turns: (Array.isArray(target?.turns) ? target.turns : []).map(Number),
-        messageIds: Array.isArray(target?.messageIds) ? target.messageIds.map(String) : [],
+      return withSessionLock(sessionId, async () => {
+        const options = {
+          kind,
+          turns: (Array.isArray(target?.turns) ? target.turns : []).map(Number),
+          messageIds: Array.isArray(target?.messageIds) ? target.messageIds.map(String) : [],
+          targetSeqs: Array.isArray(target?.targetSeqs) ? target.targetSeqs.map(Number) : [],
+        }
+        if (options.turns.length === 0 && options.messageIds.length === 0 && options.targetSeqs.length === 0) {
+          return { ok: false, error: { code: 'EMPTY', message: '没有指定要删除的目标' } }
+        }
+        const result = await this.commitDeletionAndMaybeRemove(sessionId, events => {
+          let perCall = options
+          if (options.targetSeqs.length > 0) {
+            const resolved = turnsAtSeqs(events, options.targetSeqs)
+            if (resolved.ok !== true) return resolved
+            perCall = { ...options, turns: [...new Set([...options.turns, ...resolved.turns])] }
+          }
+          return planPartialDeletion(events, perCall)
+        })
+        if (result.ok === true) result.value.kind = kind
+        return result
+      })
+    },
+
+    /**
+     * 会话右键「删除会话」：把这个会话在 DSH 里的全部痕迹清掉（不可恢复）。
+     *
+     * 和归档不同，归档只是把 id 放进隐藏集合；这里会真正删掉日志、投影缓存、
+     * 工作区引用、归档/置顶记录和本插件的规则文件。
+     * 支持已打开（live）和未打开（cold）两种会话；正在运行的先按正常取消
+     * 流程停下来，停不干净就拒绝，不会强拆运行中的 agent。
+     */
+    async deleteSession(sessionId) {
+      const id = String(sessionId ?? '')
+      if (!isSafeSessionId(id)) {
+        return { ok: false, error: { code: 'BAD_REQUEST', message: '非法的会话 ID' } }
       }
-      if (options.turns.length === 0 && options.messageIds.length === 0) {
-        return { ok: false, error: { code: 'EMPTY', message: '没有指定要删除的目标' } }
-      }
-      const result = await this.commitDeletionAndMaybeRemove(sessionId, events => planPartialDeletion(events, options))
-      if (result.ok === true) result.value.kind = kind
-      return result
+      return withSessionLock(id, async () => {
+        try {
+          const persistence = ctx.get?.('sessionPersistence') ?? ctx.sessionPersistence
+          const liveSession = live(id)
+
+          // ① 会话正在运行或维护：先取消并等它收尾
+          let agent
+          try { agent = ctx.get?.('agents')?.get?.(id) } catch { agent = undefined }
+          if (isAgentBusy(agent)) {
+            try { agent.cancel?.({ kind: 'user' }) } catch { /* 下面统一判定 */ }
+            const stopped = await waitAgentIdle(agent, 15000)
+            let after
+            try { after = ctx.get?.('agents')?.get?.(id) } catch { after = undefined }
+            if (!stopped || isAgentBusy(after)) {
+              return { ok: false, error: { code: 'BUSY', message: '会话仍在运行，未能停止，请稍后再删' } }
+            }
+          }
+
+          // ② 已打开的会话：确认有 JSONL 文件可删，再走正常关闭流程
+          if (liveSession !== undefined) {
+            let file
+            try {
+              const snapshot = await persistence?.stat?.(id)
+              if (typeof snapshot?.location?.path === 'string') file = snapshot.location.path
+            } catch { /* 忽略 */ }
+            if (typeof file !== 'string' || file === '') {
+              return { ok: false, error: { code: 'UNSUPPORTED_STORAGE', message: '当前存储后端不是 JSONL 文件存储，为避免重启后数据复活已拒绝删除会话' } }
+            }
+            const removed = await removeSessionData(ctx, liveSession, file)
+            if (removed?.ok !== true) {
+              return { ok: false, error: { code: 'BUSY', message: removed?.reason ?? '会话未能删除' } }
+            }
+            return { ok: true, value: { sessionId: id, live: true, notes: removed.notes } }
+          }
+
+          // ③ 未打开的冷会话：直接从磁盘和各个索引里清掉
+          let snapshot
+          try {
+            snapshot = await persistence?.stat?.(id)
+          } catch (error) {
+            return { ok: false, error: { code: 'IO', message: `读取会话信息失败: ${String(error?.message ?? error)}` } }
+          }
+          if (snapshot === undefined || snapshot === null) {
+            return { ok: false, error: { code: 'NOT_FOUND', message: '找不到这个会话' } }
+          }
+          let file = typeof snapshot?.location?.path === 'string' ? snapshot.location.path : undefined
+          if (file === undefined) {
+            try {
+              const listed = await persistence?.list?.()
+              const hit = Array.isArray(listed) ? listed.find(item => item?.header?.id === id) : undefined
+              if (typeof hit?.location?.path === 'string') file = hit.location.path
+            } catch { /* 忽略 */ }
+          }
+          if (file === undefined) {
+            return { ok: false, error: { code: 'UNSUPPORTED_STORAGE', message: '找不到这个会话的 JSONL 日志文件；非 JSONL 存储后端不支持删除磁盘日志' } }
+          }
+          const removed = await removeColdSessionData(ctx, id, file)
+          if (removed.ok !== true) return removed
+          return { ok: true, value: { sessionId: id, live: false, notes: removed.notes } }
+        } catch (error) {
+          return { ok: false, error: { code: 'INTERNAL', message: String(error?.message ?? error) } }
+        }
+      })
     },
   }
 }
@@ -1173,7 +1566,7 @@ export function apply(ctx) {
 
   const attach = (session) => {
     try {
-      if (patchSession(session)) {
+      if (patchSession(session, ctx)) {
         ctx.logger?.debug?.(`[ctx-editor] 已接管会话 ${String(session.id)}`)
       }
     } catch (error) {
@@ -1208,7 +1601,7 @@ export function apply(ctx) {
         } catch {
           return json({ ok: false, error: { code: 'BAD_REQUEST', message: '请求体不是合法 JSON' } }, 400)
         }
-        const { op, sessionId, messageId, text, turns, kind, messageIds } = body ?? {}
+        const { op, sessionId, messageId, text, turns, kind, messageIds, targetSeqs } = body ?? {}
         if (typeof sessionId !== 'string' || sessionId === '') {
           return json({ ok: false, error: { code: 'BAD_REQUEST', message: '缺少 sessionId' } }, 400)
         }
@@ -1219,21 +1612,26 @@ export function apply(ctx) {
             case 'get':
               return json(editor.getMessage(sessionId, String(messageId)))
             case 'edit':
-              return json(await editor.edit(sessionId, String(messageId), String(text ?? '')))
+              if (typeof text !== 'string') return json({ ok: false, error: { code: 'BAD_REQUEST', message: 'text 必须是字符串' } }, 400)
+              return json(await editor.edit(sessionId, String(messageId), text))
             case 'hide':
-              return json(editor.setHidden(sessionId, String(messageId), true))
+              return json(await editor.setHidden(sessionId, String(messageId), true))
             case 'show':
-              return json(editor.setHidden(sessionId, String(messageId), false))
+              return json(await editor.setHidden(sessionId, String(messageId), false))
             case 'reset':
-              return json(editor.reset(sessionId))
+              return json(await editor.reset(sessionId))
+            case 'resetMessage':
+              return json(await editor.reset(sessionId, String(messageId)))
             case 'listTurns':
               return json(editor.listTurns(sessionId))
             case 'deleteTurns':
-              return json(await editor.deleteTurns(sessionId, turns, { purge: body?.purge === true }))
+              return json(await editor.deleteTurns(sessionId, turns, { purge: body?.purge === true, targetSeqs }))
             case 'deletePartial':
-              return json(await editor.deletePartial(sessionId, kind, { turns, messageIds }))
+              return json(await editor.deletePartial(sessionId, kind, { turns, messageIds, targetSeqs }))
             case 'deletePromptOnly':
               return json(await editor.deletePromptOnly(sessionId, { turns, messageIds }))
+            case 'deleteSession':
+              return json(await editor.deleteSession(sessionId))
             default:
               return json({ ok: false, error: { code: 'BAD_REQUEST', message: `未知操作 ${String(op)}` } }, 400)
           }

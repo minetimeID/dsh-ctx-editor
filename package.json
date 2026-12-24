@@ -1,9 +1,9 @@
 {
   "name": "@local/ctx-editor",
-  "version": "0.3.0",
+  "version": "0.5.0",
   "private": true,
   "type": "module",
-  "description": "Edit, hide, and delete conversation turns in the stored session log. Deleting a turn from an assistant message keeps only the human prompt; clearing everything removes the session.",
+  "description": "Non-destructive edit (original log file preserved, one-click restore), hide from model, and guarded turn deletion. Deleting from an assistant bar keeps the human prompt.",
   "exports": {
     ".": "./index.js",
     "./delete": "./delete.js",
@@ -30,7 +30,8 @@
       "immediately": true,
       "inject": [
         "@deepseek-ai/dsh-client-ui-conversation",
-        "@deepseek-ai/dsh-client-ui-chat"
+        "@deepseek-ai/dsh-client-ui-chat",
+        "@deepseek-ai/dsh-client-ui-context-menu"
       ]
     }
   }
