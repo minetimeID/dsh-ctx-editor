@@ -369,6 +369,7 @@ window.__ModuleLoader__.load({
       area.setSelectionRange(area.value.length, area.value.length)
     }
 
+    let sessionsServiceGlobal = null
     const cache = new Map()
     const turnsCache = new Map()
     const inflightNodes = new Map()
@@ -418,7 +419,7 @@ window.__ModuleLoader__.load({
     }
 
     /** 通用浮层：一块面板 + 确认框，删除轮次用。 */
-    function openConfirm({ titleText, hintText, confirmText, onConfirm }) {
+    function openConfirm({ titleText, hintText, confirmText, onConfirm, repairSessionId }) {
       const t = key => (TEXT[pickLang()][key] ?? key)
       const overlay = document.createElement('div')
       overlay.style.cssText = 'position:fixed;inset:0;z-index:99999;display:flex;align-items:center;justify-content:center;background:var(--dsw-alias-bg-mask-2,rgba(0,0,0,.35))'
@@ -477,6 +478,34 @@ window.__ModuleLoader__.load({
 
       const cancel = mk(t('cancel'), false)
       cancel.onclick = () => { if (!running) close() }
+
+      const repairBtn = mk(pickLang() === 'zh' ? '尝试无损修复系统头结构' : 'Try non-destructive head-order repair', false)
+      repairBtn.style.display = 'none'
+      repairBtn.style.marginRight = 'auto'
+      repairBtn.onclick = async () => {
+        if (running || typeof repairSessionId !== 'string' || repairSessionId === '') return
+        running = true
+        repairBtn.disabled = true
+        repairBtn.style.opacity = '0.4'
+        repairBtn.textContent = TEXT[pickLang()].working
+        try {
+          const result = await callHost({ op: 'repairHead', sessionId: repairSessionId })
+          if (result.ok !== true) throw new Error(result.error?.message ?? t('failed'))
+          close()
+          hintAfterSave(pickLang() === 'zh' ? '已修复系统提示头顺序（未删除任何消息），请重新执行刚才的操作' : 'System head order repaired (no messages deleted). Please retry the action.')
+          const sessions = sessionsServiceGlobal
+          if (sessions) {
+            try { await refreshAfterDelete(sessions, repairSessionId) } catch { /* ignore */ }
+          }
+        } catch (error) {
+          hint.textContent = `${hintText}\n\n${t('failed')}: ${String(error?.message ?? error)}`
+          hint.style.color = 'var(--dsw-alias-state-error-primary,#c00)'
+          running = false
+          repairBtn.disabled = false
+          repairBtn.style.opacity = '1'
+          repairBtn.textContent = pickLang() === 'zh' ? '尝试无损修复系统头结构' : 'Try non-destructive head-order repair'
+        }
+      }
       const confirm = mk(confirmText, true)
       confirm.onmouseenter = () => { if (!running) confirm.style.background = '#dfe1e5' }
       confirm.onmouseleave = () => { confirm.style.background = '#e8eaed' }
@@ -494,6 +523,10 @@ window.__ModuleLoader__.load({
         } catch (error) {
           hint.textContent = `${hintText}\n\n${t('failed')}: ${String(error?.message ?? error)}`
           hint.style.color = 'var(--dsw-alias-state-error-primary,#c00)'
+          if (String(error?.message ?? error).includes('没有受保护的系统头') && typeof repairSessionId === 'string' && repairSessionId !== '') {
+            repairBtn.style.display = ''
+            hint.textContent = `${hint.textContent}\n\n${pickLang() === 'zh' ? '提示：这是此前「保留提问」删除系统头后轮次后又继续发消息造成的结构错位；可点左下角按钮无损调整顺序（不删任何消息）。' : 'Hint: a previous keep-prompt deletion removed the system head; you can repair the order without deleting messages.'}`
+          }
           running = false
           confirm.disabled = false
           cancel.disabled = false
@@ -505,7 +538,7 @@ window.__ModuleLoader__.load({
 
       overlay.addEventListener('click', event => { if (event.target === overlay && !running) close() })
       document.addEventListener('keydown', onKey)
-      row.append(cancel, confirm)
+      row.append(repairBtn, cancel, confirm)
       panel.append(title, hint, row)
       setAttr(panel, 'role', 'dialog')
       setAttr(panel, 'aria-modal', 'true')
@@ -758,6 +791,7 @@ window.__ModuleLoader__.load({
             titleText: `${t('purgeTitle')} #${number}`,
             hintText: t('purgeHint'),
             confirmText: t('purgeConfirm'),
+            repairSessionId: sessionId,
             onConfirm: async () => {
               setBusy(true)
               try {
@@ -977,6 +1011,7 @@ window.__ModuleLoader__.load({
             titleText: deleteKind === 'model' ? t('deleteModelTitle') : t('deleteUserTitle'),
             hintText: deleteKind === 'model' ? t('deleteModelHint') : t('deleteUserHint'),
             confirmText: t('deleteConfirm'),
+            repairSessionId: sessionId,
             onConfirm: async () => {
               setRowBusy(true)
               try {
@@ -1039,6 +1074,7 @@ window.__ModuleLoader__.load({
     return {
       inject: ['slots'],
       apply(ctx) {
+        try { sessionsServiceGlobal = ctx.get('sessions') } catch { sessionsServiceGlobal = null }
         // sessions 是可选依赖：拿得到就用于即时刷新界面，拿不到就退回提示用户切换会话。
         // 放在顶层 inject 里会让整块 UI 等这个服务，缺一个就整组按钮都不出现。
         const sessionsOf = () => {
@@ -1082,7 +1118,27 @@ window.__ModuleLoader__.load({
               order: 700,
               resolve: ({ sessionId, displayTitle }) => {
                 const t = key => (TEXT[pickLang()][key] ?? key)
+                const zh = pickLang() === 'zh'
                 return [{
+                  id: 'repair-head-session',
+                  label: zh ? '修复日志保护头（历史加载失败时）' : 'Repair system head (history fails to load)',
+                  separatorBefore: true,
+                  run: () => {
+                    openConfirm({
+                      titleText: zh ? '修复会话系统头结构' : 'Repair system head order',
+                      hintText: zh
+                        ? '用于历史加载失败、报 system/message requires a protected first surface head / 前面没有受保护的系统头的会话。会把悬在系统头前面的孤儿消息无损挪到系统头后面（不删除任何消息、不改正文），修复前会自动备份原日志。确认继续？'
+                        : 'For sessions failing history load with protected-head errors. Moves orphan surface messages after the protected system head without deleting or editing any message, and backs up the log first.',
+                      confirmText: zh ? '开始修复' : 'Repair',
+                      onConfirm: async () => {
+                        const r = await callHost({ op: 'repairHead', sessionId })
+                        if (r.ok !== true) throw new Error(r.error?.message ?? t('failed'))
+                        hintAfterSave(zh ? '修复完成（原日志已备份），请点击会话重新加载历史' : 'Repaired (log backed up). Click the session to reload history.')
+                        try { await sessionsOf()?.refresh?.() } catch { /* ignore */ }
+                      },
+                    })
+                  },
+                }, {
                   id: 'delete-session',
                   label: t('deleteSessionMenu'),
                   icon: { key: 'ctx-editor.delete-session' },

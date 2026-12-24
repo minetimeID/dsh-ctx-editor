@@ -24,7 +24,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { planTurnDeletion, planPurgeDeletion, planPartialDeletion, planKeepPromptDeletion, turnRegions, turnsAtSeqs, protectedHeadOf, rewriteLogFile, decodeFrames, sessionIsEmpty } from './delete.js'
+import { planTurnDeletion, planPurgeDeletion, planPartialDeletion, planKeepPromptDeletion, turnRegions, turnsAtSeqs, repairOrphanBeforeHead, protectedHeadOf, rewriteLogFile, decodeFrames, sessionIsEmpty } from './delete.js'
 
 /** session -> Map<messageId, rule>，rule = { kind:'hide' } | { kind:'edit', content, originalContent } */
 const rulesBySession = new WeakMap()
@@ -1099,6 +1099,102 @@ function editorFor(ctx) {
       })
     },
 
+    /** 无损修复系统提示头顺序（支持已打开的 live 会话与未打开/加载失败的冷会话）。 */
+    async repairHead(sessionId) {
+      return withSessionLock(sessionId, async () => {
+        const session = live(sessionId)
+        if (session !== undefined) {
+          return this.commitDeletion(sessionId, events => {
+            const fixed = repairOrphanBeforeHead(events)
+            if (fixed.ok !== true) return fixed
+            return { ok: true, events: fixed.events, deletedSeqs: [], turnMap: fixed.turnMap, repaired: true, movedCount: fixed.movedCount }
+          })
+        }
+        // 冷会话（例如报「历史加载失败：system/message requires a protected first surface head」打不开）：直接读盘修复
+        try {
+          const persistence = ctx.get?.('sessionPersistence') ?? ctx.sessionPersistence
+          try {
+            const agent = ctx.get?.('agents')?.get?.(sessionId)
+            if (isAgentBusy(agent)) return { ok: false, error: { code: 'BUSY', message: '会话正在运行或维护中，不能离线修复' } }
+          } catch { /* 忽略 */ }
+
+          let file
+          try {
+            const snapshot = await persistence?.stat?.(sessionId)
+            if (typeof snapshot?.location?.path === 'string') file = snapshot.location.path
+          } catch { /* 忽略 */ }
+          if (typeof file !== 'string' || file === '') {
+            try {
+              const listed = await persistence?.list?.()
+              const hit = Array.isArray(listed) ? listed.find(item => item?.header?.id === sessionId) : undefined
+              if (typeof hit?.location?.path === 'string') file = hit.location.path
+            } catch { /* 忽略 */ }
+          }
+          if (typeof file !== 'string' || file === '' || !fs.existsSync(file)) {
+            return { ok: false, error: { code: 'NO_FILE', message: '找不到这个会话的 JSONL 日志文件，无法进行离线修复' } }
+          }
+
+          let frames, header, events
+          try {
+            frames = decodeFrames(file)
+            header = JSON.parse(frames[0].rows[0])
+            events = frames.slice(1).flatMap(f => f.rows).filter(Boolean).map(r => JSON.parse(r))
+          } catch (error) {
+            return { ok: false, error: { code: 'READ_FAILED', message: `读取日志失败：${String(error?.message ?? error)}` } }
+          }
+          if (header?.id !== sessionId) {
+            return { ok: false, error: { code: 'MISMATCH', message: '日志文件 header 里的会话 id 与请求不一致，拒绝修复' } }
+          }
+
+          const fixed = repairOrphanBeforeHead(events)
+          if (fixed.ok !== true) return { ok: false, error: { code: fixed.code, message: fixed.reason } }
+
+          // 若 tracker 里残留着旧写句柄，先安全关闭释放租约再重写
+          const writers = persistence?.tracker?.writers
+          const staleHandle = writers instanceof Map ? writers.get(sessionId) : undefined
+          if (staleHandle) {
+            try { await staleHandle.close?.() } catch (error) {
+              return { ok: false, error: { code: 'HANDLE_CLOSE_FAILED', message: `关闭残留写句柄失败，已中止：${String(error?.message ?? error)}` } }
+            }
+            releaseClosedHandleClaim(persistence.tracker, sessionId, staleHandle)
+          }
+
+          // 先备份到 $DSH_HOME/ctx-editor/backups/（放在会话目录之外，避免被 DSH 日志扫描误读）
+          const backupDir = path.join(storeDir(), '..', 'backups')
+          const backupFile = path.join(backupDir, `${String(sessionId).replace(/[^\w.-]/g, '_')}-${Date.now()}.jsonl.zstd`)
+          try {
+            fs.mkdirSync(backupDir, { recursive: true })
+            fs.copyFileSync(file, backupFile)
+          } catch (error) {
+            return { ok: false, error: { code: 'BACKUP_FAILED', message: `备份原日志失败，未做任何改动：${String(error?.message ?? error)}` } }
+          }
+
+          const written = rewriteLogFile(file, fixed.events, { expectBefore: events.length })
+          if (written.ok !== true) {
+            return { ok: false, error: { code: 'DISK_FAILED', message: `修复写盘失败（原日志未动，备份在 ${backupFile}）：${written.reason}` } }
+          }
+
+          try { persistence?.coldLogMemo?.delete?.(sessionId) } catch { /* 忽略 */ }
+          try { if (persistence?.listedHeaders instanceof Map) persistence.listedHeaders.clear() } catch { /* 忽略 */ }
+          try { await dropProjectionCache(ctx, sessionId, file) } catch { /* 忽略 */ }
+
+          return {
+            ok: true,
+            value: {
+              repaired: true,
+              live: false,
+              movedCount: fixed.movedCount,
+              remainingEvents: fixed.events.length,
+              bytes: written.bytes,
+              backup: backupFile,
+            },
+          }
+        } catch (error) {
+          return { ok: false, error: { code: 'INTERNAL', message: String(error?.message ?? error) } }
+        }
+      })
+    },
+
     async reset(sessionId, messageId) {
       return withSessionLock(sessionId, async () => {
         const session = live(sessionId)
@@ -1620,6 +1716,8 @@ export function apply(ctx) {
               return json(await editor.setHidden(sessionId, String(messageId), false))
             case 'reset':
               return json(await editor.reset(sessionId))
+            case 'repairHead':
+              return json(await editor.repairHead(sessionId))
             case 'resetMessage':
               return json(await editor.reset(sessionId, String(messageId)))
             case 'listTurns':
