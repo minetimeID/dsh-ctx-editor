@@ -1,5 +1,9 @@
 /**
- * 修复：给 plugin:ctx-editor/op 记录补上 ignorable: true
+ * 【仅限早期版本坏档】修复：给 plugin:ctx-editor/op 记录补上 ignorable: true
+ *
+ * 注意：当前版本（>= 0.3）已不再向会话日志写入 plugin:ctx-editor/op 事件，
+ * 正常会话无需运行本工具。仅用于修复早期 0.1/0.2 版本因缺 ignorable 标记
+ * 而被 DSH 拒绝加载的历史日志文件。运行前请自行备份原文件。
  *
  * 背景：插件误用了 session.append()，写出的自定义事件缺少 ignorable 标记，
  * 导致 DSH 加载时以 "unknown event type" 拒绝整个会话。

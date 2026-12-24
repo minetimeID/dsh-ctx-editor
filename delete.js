@@ -368,6 +368,10 @@ export function planTurnDeletion(events, targetTurns, options = {}) {
     if (typeof requestSeq === 'number' && deleted.has(requestSeq)) deleted.add(event.seq)
   }
 
+  // 压缩记录与轮次辅助记录（llm/retry、workspace/changes、translator）的协调级联
+  const pruneSeqs = reconcileAuxiliary(events, deleted, true)
+  cascadeTranslatorPairs(events, deleted)
+
   // ④ delivery 确认标记：throughSeq 之前全被删掉时它就没意义了，整条丢掉。
   //    丢掉会让其他标记的 throughSeq 位置变化，所以循环到稳定为止。
   for (;;) {
@@ -399,7 +403,6 @@ export function planTurnDeletion(events, targetTurns, options = {}) {
     const headProblem = headProblemAfterDeletion(events, deleted, regions)
     if (headProblem !== null) return fail('PROTECTED_HEAD', headProblem)
   }
-
   // ⑤ 剩下的引用一律重映射；映射不到就报错
   const survivors = []
   for (let seq = 0; seq < events.length; seq++) if (!deleted.has(seq)) survivors.push(seq)
@@ -417,7 +420,7 @@ export function planTurnDeletion(events, targetTurns, options = {}) {
 
   const out = []
   for (const oldSeq of survivors) {
-    const result = remapEvent(events[oldSeq], { remap, turnMap, deleted, events, oldSeq })
+    const result = remapEvent(events[oldSeq], { remap, turnMap, deleted, events, oldSeq, pruneSeqs })
     if (result.ok !== true) return result
     out.push(result.event)
   }
@@ -569,12 +572,16 @@ function renumberSteps(events) {
     if (map === undefined) { map = new Map(); maps.set(turn, map) }
     map.set(event.data.step, next)
   }
-  for (const event of events) {
-    const data = event.data
-    if (data === undefined || data === null || typeof data.turn !== 'number' || typeof data.step !== 'number') continue
-    const map = maps.get(data.turn)
-    const mapped = map?.get(data.step)
-    if (mapped !== undefined) data.step = mapped
+  const { regions } = turnRegions(events)
+  for (const region of regions) {
+    for (let seq = region.start; seq <= region.end && seq < events.length; seq++) {
+      const event = events[seq]
+      const data = event.data
+      if (data === undefined || data === null || data.turn !== region.turn || typeof data.step !== 'number') continue
+      const map = maps.get(data.turn)
+      const mapped = map?.get(data.step)
+      if (mapped !== undefined) data.step = mapped
+    }
   }
 }
 
@@ -719,6 +726,7 @@ export function planPartialDeletion(events, options) {
 
   // translator 配对：请求或结果任一被删，成对的一起删
   cascadeTranslatorPairs(events, deleted)
+  const pruneSeqs = reconcileAuxiliary(events, deleted, false)
 
   // delivery 确认标记：throughSeq 之前全被删光就没意义了，整条丢掉
   for (;;) {
@@ -750,7 +758,7 @@ export function planPartialDeletion(events, options) {
 
   const out = []
   for (const oldSeq of survivors) {
-    const result = remapEvent(events[oldSeq], { remap, turnMap, deleted, events, oldSeq })
+    const result = remapEvent(events[oldSeq], { remap, turnMap, deleted, events, oldSeq, pruneSeqs })
     if (result.ok !== true) return result
     out.push(result.event)
   }
@@ -766,6 +774,7 @@ export function planPartialDeletion(events, options) {
 /** 单条事件的引用重映射。返回 { ok:true, event } 或 { ok:false, ... }。 */
 function remapEvent(event, context) {
   const { remap, turnMap, deleted, events, oldSeq } = context
+  const pruned = context.pruneSeqs?.has(oldSeq) === true
   const fail = reason => ({ ok: false, code: 'DANGLING_REF', reason: `第 ${oldSeq} 条 ${event.type}：${reason}` })
   const mapSeq = (value, field) => {
     if (!Number.isInteger(value)) return { bad: `${field} 不是整数（${JSON.stringify(value)}）` }
@@ -779,7 +788,8 @@ function remapEvent(event, context) {
 
   if (Array.isArray(event.sourceEventSeqs)) {
     const mapped = []
-    for (const value of event.sourceEventSeqs) {
+    const list = pruned ? event.sourceEventSeqs.filter(value => !deleted.has(value)) : event.sourceEventSeqs
+    for (const value of list) {
       const result = mapSeq(value, 'sourceEventSeqs')
       if (result.bad !== undefined) return fail(result.bad)
       mapped.push(result.value)
@@ -818,7 +828,8 @@ function remapEvent(event, context) {
   for (const field of ['messageSeqs', 'shadowedSeqs']) {
     if (!Array.isArray(data[field])) continue
     const mapped = []
-    for (const value of data[field]) {
+    const list = (pruned && field === 'shadowedSeqs') ? data[field].filter(value => !deleted.has(value)) : data[field]
+    for (const value of list) {
       const result = mapSeq(value, `data.${field}`)
       if (result.bad !== undefined) return fail(result.bad)
       mapped.push(result.value)
@@ -827,7 +838,10 @@ function remapEvent(event, context) {
     touched = true
   }
 
-  if (data.shadowedRange !== undefined && typeof data.shadowedRange === 'object') {
+  if (pruned && data.shadowedRange !== undefined && Array.isArray(data.shadowedSeqs) && data.shadowedSeqs.length > 0) {
+    data.shadowedRange = { start: data.shadowedSeqs[0], end: data.shadowedSeqs[data.shadowedSeqs.length - 1] }
+    touched = true
+  } else if (data.shadowedRange !== undefined && typeof data.shadowedRange === 'object') {
     const range = { ...data.shadowedRange }
     for (const field of ['start', 'end']) {
       if (range[field] === undefined) continue
@@ -876,14 +890,209 @@ function remapEvent(event, context) {
 
   if (typeof data.turn === 'number') {
     const mapped = turnMap.get(data.turn)
-    if (mapped === undefined) return fail(`data.turn=${data.turn} 找不到对应的幸存轮次`)
-    data.turn = mapped
+    if (mapped === undefined) {
+      if (event.type === 'tool/result') {
+        // 后台任务晚到的 tool/result：发起轮被删，归入它当前所在的幸存轮
+        const enclosing = turnRegionAt(events, deleted, oldSeq)
+        const fallback = enclosing !== null ? turnMap.get(enclosing) : undefined
+        if (fallback === undefined) return fail(`data.turn=${data.turn} 找不到对应的幸存轮次`)
+        data.turn = fallback
+      } else if (event.type.startsWith('compaction/')) {
+        data.turn = null
+      } else {
+        return fail(`data.turn=${data.turn} 找不到对应的幸存轮次`)
+      }
+    } else {
+      data.turn = mapped
+    }
     touched = true
   }
 
   if (touched) next.data = data
 
   return { ok: true, event: next }
+}
+
+/**
+ * 按稳定的 seq（而不是易重排的轮次号）把目标定位到当前日志的真实轮次号。
+ * @param {Array<object>} events 完整日志（seq 稠密）
+ * @param {number[]} seqs 目标事件 seq
+ * @param {{ exactStart?: boolean }} options exactStart=true 时 seq 必须正好是 turn/start 的 seq
+ * @returns {{ ok: true, turns: number[] } | { ok: false, code: string, reason: string }}
+ */
+export function turnsAtSeqs(events, seqs, options = {}) {
+  const { regions, problem } = turnRegions(events)
+  if (problem !== null) return { ok: false, code: 'NOT_IDLE', reason: problem }
+  const found = new Set()
+  for (const raw of Array.isArray(seqs) ? seqs : []) {
+    const seq = Number(raw)
+    if (!Number.isInteger(seq) || seq < 0 || seq >= events.length) {
+      return { ok: false, code: 'STALE_TARGET', reason: `目标位置 seq=${String(raw)} 已不存在（请刷新后重试）` }
+    }
+    const region = options.exactStart === true
+      ? regions.find(candidate => candidate.start === seq)
+      : regions.find(candidate => seq >= candidate.start && seq <= candidate.end)
+    if (region === undefined) {
+      return { ok: false, code: 'STALE_TARGET', reason: `目标轮次已不存在或位置已变动（seq=${seq}），请刷新后重试` }
+    }
+    found.add(region.turn)
+  }
+  if (found.size === 0) return { ok: false, code: 'EMPTY', reason: '没有指定要删除的轮次' }
+  return { ok: true, turns: [...found].sort((a, b) => a - b) }
+}
+
+/** oldSeq 在幸存事件里所属的轮次号（没有则 null）。 */
+function turnRegionAt(events, deleted, oldSeq) {
+  let current = null
+  for (let i = 0; i <= oldSeq; i++) {
+    const e = events[i]
+    if (deleted.has(e.seq)) continue
+    if (e.type === 'turn/start') current = e.data?.turn
+    else if (e.type === 'turn/end') current = null
+  }
+  return current
+}
+
+/** 协调压缩相关记录；返回 true 表示本轮新增删除了事件。 */
+function reconcileCompactionUnits(events, deleted, pruneSeqs) {
+  let changed = false
+  const groups = []
+  const open = new Map()
+  for (const event of events) {
+    if (event.type === 'compaction/start' && typeof event.data?.compactionId === 'string') {
+      open.set(event.data.compactionId, { items: new Set([event.seq]), summaries: [], checkpoints: [] })
+    } else if (event.type === 'compaction/summary' || event.type === 'compaction/prune') {
+      const g = typeof event.data?.compactionId === 'string' ? open.get(event.data.compactionId) : undefined
+      if (g) { g.items.add(event.seq); g.summaries.push(event) }
+    } else if (event.type === 'user/message' && event.data?.source?.kind === 'compact-checkpoint') {
+      const g = typeof event.data?.source?.compactionId === 'string' ? open.get(event.data.source.compactionId) : undefined
+      if (g) { g.items.add(event.seq); g.checkpoints.push(event) }
+    } else if (event.type === 'compaction/end' && typeof event.data?.compactionId === 'string') {
+      const g = open.get(event.data.compactionId)
+      if (g) { g.items.add(event.seq); groups.push(g); open.delete(event.data.compactionId) }
+    }
+  }
+
+  const groupedSummaries = new Set()
+  const groupedCheckpoints = new Set()
+  for (const g of groups) {
+    for (const s of g.summaries) groupedSummaries.add(s.seq)
+    for (const c of g.checkpoints) groupedCheckpoints.add(c.seq)
+  }
+
+  const canKeepCheckpoint = (c) => {
+    const op = c.surfaceOp
+    if (op && typeof op === 'object' && (deleted.has(op.startSeq) || deleted.has(op.endSeq))) return false
+    return (c.sourceEventSeqs ?? []).some(v => !deleted.has(v))
+  }
+
+  const reconcileUnit = (items, summaries, checkpoints) => {
+    let touches = false
+    for (const seq of items) if (deleted.has(seq)) touches = true
+    for (const s of summaries) {
+      if (Array.isArray(s.data?.shadowedSeqs) && s.data.shadowedSeqs.some(v => deleted.has(v))) touches = true
+    }
+    for (const c of checkpoints) {
+      if ((c.sourceEventSeqs ?? []).some(v => deleted.has(v))) touches = true
+    }
+    if (!touches) return
+
+    let canPrune = true
+    for (const seq of items) if (deleted.has(seq)) canPrune = false
+    for (const s of summaries) {
+      if (Array.isArray(s.data?.shadowedSeqs) && s.data.shadowedSeqs.filter(v => !deleted.has(v)).length === 0) canPrune = false
+    }
+    for (const c of checkpoints) {
+      if (!canKeepCheckpoint(c)) canPrune = false
+    }
+
+    if (canPrune) {
+      for (const seq of items) pruneSeqs.add(seq)
+    } else {
+      for (const seq of items) {
+        if (!deleted.has(seq)) { deleted.add(seq); changed = true }
+      }
+    }
+  }
+
+  for (const g of groups) reconcileUnit(g.items, g.summaries, g.checkpoints)
+
+  for (const event of events) {
+    if (deleted.has(event.seq)) continue
+    if (event.type === 'compaction/summary' || event.type === 'compaction/prune') {
+      if (groupedSummaries.has(event.seq) || !Array.isArray(event.data?.shadowedSeqs)) continue
+      if (!event.data.shadowedSeqs.some(v => deleted.has(v))) continue
+      const live = event.data.shadowedSeqs.filter(v => !deleted.has(v))
+      if (live.length > 0) pruneSeqs.add(event.seq)
+      else { deleted.add(event.seq); changed = true }
+    } else if (event.type === 'user/message' && event.data?.source?.kind === 'compact-checkpoint' && !groupedCheckpoints.has(event.seq)) {
+      const srcs = event.sourceEventSeqs ?? []
+      if (!srcs.some(v => deleted.has(v))) continue
+      if (canKeepCheckpoint(event)) pruneSeqs.add(event.seq)
+      else { deleted.add(event.seq); changed = true }
+    }
+  }
+  return changed
+}
+
+/**
+ * 协调压缩记录、失配的重试标记和归属已删轮的 workspace/changes，循环到不动点。
+ * @returns {Set<number>} pruneSeqs：重映射时允许剔除已删引用的 seq 集合
+ */
+function reconcileAuxiliary(events, deleted, checkTurnRefs) {
+  const pruneSeqs = new Set()
+  for (;;) {
+    let changed = reconcileCompactionUnits(events, deleted, pruneSeqs)
+
+    if (checkTurnRefs) {
+      const aliveTurns = new Set()
+      for (const event of events) if (!deleted.has(event.seq) && event.type === 'turn/start') aliveTurns.add(event.data?.turn)
+      for (const event of events) {
+        if (deleted.has(event.seq) || event.type !== 'workspace/changes') continue
+        if (typeof event.data?.turn === 'number' && !aliveTurns.has(event.data.turn)) {
+          deleted.add(event.seq)
+          changed = true
+        }
+      }
+    }
+
+    let curTurn = null
+    let curStep = null
+    let nextStep = 1
+    let provider
+    const scheduledKeys = new Set()
+    for (const event of events) {
+      if (deleted.has(event.seq)) continue
+      const d = event.data ?? {}
+      if (event.type === 'turn/start') { curTurn = d.turn; curStep = null; nextStep = 1 }
+      else if (event.type === 'step/start') { curStep = d.step; nextStep = d.step + 1 }
+      else if (event.type === 'step/end') { curStep = null }
+      else if (event.type === 'turn/end') { curTurn = null; curStep = null }
+      else if (event.type === 'request/header') provider = d.header?.config?.provider
+      else if (event.type === 'llm/retry') {
+        const effStep = curStep ?? nextStep - 1
+        if (curTurn === null || d.turn !== curTurn || d.step !== effStep || d.provider !== provider) {
+          if (!deleted.has(event.seq)) { deleted.add(event.seq); changed = true }
+        } else {
+          scheduledKeys.add(JSON.stringify([d.retryId, d.retry]))
+        }
+      }
+    }
+    const seenStarts = new Set()
+    for (const event of events) {
+      if (deleted.has(event.seq) || event.type !== 'llm/retry-started') continue
+      const d = event.data ?? {}
+      const key = JSON.stringify([d.retryId, d.retry])
+      if (!scheduledKeys.has(key) || seenStarts.has(key)) {
+        deleted.add(event.seq)
+        changed = true
+      } else {
+        seenStarts.add(key)
+      }
+    }
+
+    if (!changed) return pruneSeqs
+  }
 }
 
 /** 删完自检：不通过就不要写盘。 */
@@ -921,8 +1130,16 @@ export function selfCheck(events) {
         }
         openStep = null
         nextStep += 1
-      } else if (typeof data?.step === 'number' && event.type !== 'turn/start' && event.type !== 'turn/end') {
-        if (openStep === null || data.step !== openStep || data.turn !== region.turn) {
+      } else if (event.type !== 'turn/start' && event.type !== 'turn/end' && data !== undefined && data !== null) {
+        // 与官方 Relationships 对齐：普通 append 的 system/developer/assistant/tool 消息要求匹配 open step；
+        // 替换型裁剪 tool/result（surfaceOp replace）只要求落在打开的轮内，其 turn/step 是原事件坐标。
+        const mustMatchOpenStep = event.type === 'system/message'
+          || event.type === 'developer/message'
+          || event.type === 'assistant/attempt'
+          || event.type === 'assistant/message'
+          || event.type === 'tool/call'
+          || (event.type === 'tool/result' && event.surfaceOp === 'append')
+        if (mustMatchOpenStep && (openStep === null || data.step !== openStep || data.turn !== region.turn)) {
           return problem(`第 ${seq} 条 ${event.type} 的 turn/step 与当前打开的 step 不匹配`)
         }
       }
