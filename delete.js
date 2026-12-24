@@ -402,6 +402,16 @@ export function planTurnDeletion(events, targetTurns, options = {}) {
   if (purge) {
     const headProblem = headProblemAfterDeletion(events, deleted, regions)
     if (headProblem !== null) return fail('PROTECTED_HEAD', headProblem)
+    // 任何删除模式都适用：删完后若 surface 非空，第一位必须仍有受保护的 system/message 头。
+    // 否则下一轮 DSH 追加新 system/message 时会落在幸存的 user/message 后面（无保护头的 system/message），
+    // 整份日志随即被官方校验器与后续 selfCheck 拒绝（当场没有 system/message 时校验器是看不出来的）。
+    // 替换型系统头被删后原始头浮回第一位（head >= 0）属于安全情况，仍然允许。
+    {
+      const state = survivingSurfaceHead(events, deleted)
+      if (!state.safe) {
+        return fail('PROTECTED_HEAD', '删完会把最后的系统提示头删掉，但 surface 上还留着其他轮的用户提问；下一轮重新注入系统提示后会失去保护头依托（官方校验与后续删除都会失败）。如需删除本轮，请连同保留这些提问所需的轮次一起调整，或改用不删系统头骨架的局部模型块删除。')
+      }
+    }
   }
   // ⑤ 剩下的引用一律重映射；映射不到就报错
   const survivors = []
@@ -941,6 +951,29 @@ export function turnsAtSeqs(events, seqs, options = {}) {
   return { ok: true, turns: [...found].sort((a, b) => a - b) }
 }
 
+/** 模拟幸存事件的 surface 折叠，判断删后是否为空 surface 或仍有受保护头。 */
+function survivingSurfaceHead(events, deleted) {
+  const surfaces = []
+  let head = -1
+  for (const event of events) {
+    if (deleted.has(event.seq) || !SURFACE_TYPES.has(event.type)) continue
+    const isSystem = event.type === 'system/message'
+    const op = event.surfaceOp ?? 'append'
+    if (op === 'append') {
+      if (isSystem && surfaces.length === 0) head = event.seq
+      surfaces.push(event.seq)
+      continue
+    }
+    const start = surfaces.indexOf(op.startSeq)
+    const end = surfaces.indexOf(op.endSeq)
+    if (start < 0 || end < start) continue
+    const removed = surfaces.slice(start, end + 1)
+    if (head >= 0 && removed.includes(head) && isSystem && removed.length === 1) head = event.seq
+    surfaces.splice(start, removed.length, event.seq)
+  }
+  return { safe: surfaces.length === 0 || head >= 0, head, length: surfaces.length }
+}
+
 /** oldSeq 在幸存事件里所属的轮次号（没有则 null）。 */
 function turnRegionAt(events, deleted, oldSeq) {
   let current = null
@@ -1093,6 +1126,89 @@ function reconcileAuxiliary(events, deleted, checkTurnRefs) {
 
     if (!changed) return pruneSeqs
   }
+}
+
+/**
+ * 无损修复「系统提示头之前出现孤儿 surface 消息」的结构畸形。
+ *
+ * 成因：旧版 keepPrompt 删含系统头的轮次时只留下 orphan user/message；下一轮新追加的
+ * system/message 落在它后面，导致 surface 首节点不是受保护系统头。官方 format 校验器会
+ * 报 "system/message requires a protected first surface head"，selfCheck 报
+ * "前面没有受保护的系统头"。
+ *
+ * 做法：把落在首个受保护系统头之前的非 system surface 节点原样挪到该系统头之后（紧挨着它），
+ * 一个事件都不删、一个字都不改；随后重排 seq、turn 号保持 1..M，并用与删除相同的 remapEvent
+ * 重映射全部交叉引用；若重映射无法满足官方「引用必须指向更早事件」约束则拒绝，不写盘。
+ *
+ * @param {Array<object>} events 完整事件数组（seq 稠密）
+ * @returns {{ ok: true, events: object[], turnMap: Map<number, number>, movedCount: number }
+ *          | { ok: false, code: string, reason: string }}
+ */
+export function repairOrphanBeforeHead(events) {
+  const fail = (code, reason) => ({ ok: false, code, reason })
+  for (let i = 0; i < events.length; i++) {
+    if (events[i]?.seq !== i) return fail('NOT_DENSE', `第 ${i} 条事件的 seq 是 ${events[i]?.seq}，日志不稠密`)
+  }
+
+  // 先定位首个 system/message 事件
+  // 用 indexOf 找到「不在当前 surface 但在原始日志中排在系统头之前」的孤儿节点：
+  // 更简单稳妥的方式：找首个系统头事件，凡 seq < headEvent.seq 且在当前 surface 重放里出现在它前面的非系统节点才需要移动。
+  const headIdx = events.findIndex(e => e.type === 'system/message')
+  if (headIdx < 0) return fail('NOT_NEEDED', '日志里没有 system/message，不属于本修复的范围')
+  const headSeq = events[headIdx].seq
+
+  // 精确模拟到 headIdx 时的 surface 顺序
+  const surfaceBeforeHead = []
+  for (let i = 0; i <= headIdx; i++) {
+    const e = events[i]
+    if (!SURFACE_TYPES.has(e.type)) continue
+    const op = e.surfaceOp ?? 'append'
+    if (op === 'append') surfaceBeforeHead.push(e.seq)
+    else {
+      const a = surfaceBeforeHead.indexOf(op.startSeq)
+      const b = surfaceBeforeHead.indexOf(op.endSeq)
+      if (a < 0 || b < a) return fail('UNREPAIRABLE', `第 ${e.seq} 条的替换区间不在当前 surface 上`)
+      surfaceBeforeHead.splice(a, b - a + 1, e.seq)
+    }
+  }
+  const hPos = surfaceBeforeHead.indexOf(headSeq)
+  const moveSeqs = new Set(hPos > 0 ? surfaceBeforeHead.slice(0, hPos).filter(seq => {
+    const ev = events[seq]
+    return ev?.type !== 'system/message'
+  }) : [])
+  if (moveSeqs.size === 0) return fail('NOT_NEEDED', '系统提示头顺序正常，无需修复')
+
+  // 原相对顺序：把需要移动的节点从原位置取出，紧插到 head 事件之后
+  const moving = []
+  const rest = []
+  for (let i = 0; i < events.length; i++) {
+    if (i < headIdx && moveSeqs.has(events[i].seq)) moving.push(events[i])
+    else rest.push(events[i])
+  }
+  const restHeadIdx = rest.findIndex(e => e.seq === headSeq)
+  const reordered = [...rest.slice(0, restHeadIdx + 1), ...moving, ...rest.slice(restHeadIdx + 1)]
+  const remap = new Map(reordered.map((e, i) => [e.seq, i]))
+
+  // turn 号按 turn/start 顺序重排成 1..M（与原编号一致）
+  const turnMap = new Map()
+  let nextTurn = 1
+  for (const e of reordered) {
+    if (e.type === 'turn/start') { turnMap.set(e.data?.turn, nextTurn); nextTurn += 1 }
+  }
+  const deleted = new Set() // 无损修复不删除任何事件
+
+  const out = []
+  for (const old of reordered) {
+    const oldSeq = old.seq
+    const result = remapEvent(old, { remap, turnMap, deleted, events, oldSeq })
+    if (result.ok !== true) return fail('UNREPAIRABLE', `引用重映射失败（${result.reason}），为保证安全未写盘`)
+    out.push(result.event)
+  }
+  for (let i = 0; i < out.length; i++) out[i].seq = i
+
+  const check = selfCheck(out)
+  if (check !== null) return fail('SELF_CHECK', check)
+  return { ok: true, events: out, turnMap, movedCount: moving.length }
 }
 
 /** 删完自检：不通过就不要写盘。 */

@@ -305,6 +305,9 @@ Host 侧日志已经删对、缓存也清了，`resync()` 拿到的 opening snap
 
 ## 限制
 
+- **删除后保护头安全规则（所有删除模式统一生效）**：删完后若 surface 非空，第一位必须仍有受保护的 system/message 头（删替换型系统头后原始头浮回第一位属于安全情况；surface 完全为空也安全）。否则下一轮 DSH 新追加的 system/message 会落在幸存的用户提问后面，形成「无保护头的 system/message」——当场官方校验可能看不出来，下一轮注入系统提示后整份日志就被官方校验器与后续删除自检拒绝。这类操作一律提前返回 PROTECTED_HEAD 拒绝。
+- **已损坏日志的无损修复（op: 'repairHead'）**：若历史日志已被旧版本写成「系统头前有孤儿提问」，删除确认框报「前面没有受保护的系统头」时会自动出现「尝试无损修复系统头结构」按钮（也可直接调 Host op: 'repairHead'；若会话已损坏到报「历史加载失败」根本打不开，可在左侧会话列表右键该会话，点「修复日志保护头（历史加载失败时）」直接离线修复，插件会自动把原日志备份到 `$DSH_HOME/ctx-editor/backups/` 后再写回）。它把系统头前的非系统 surface 节点原样挪到系统头之后、重映射全部序号引用，不删除任何消息、不改任何正文，并复用会话串行锁、忙检、写盘复验、缓存清理和句柄安全重开。修复后原来的删除操作即可正常执行。
+
 - 修改只作用于**之后的请求**，模型已经看过的内容无法收回
 - 被隐藏的内容仍在磁盘日志里，导出会话看到的是原文
 - 工具返回不支持编辑（只支持隐藏）
@@ -363,6 +366,8 @@ Host 侧日志已经删对、缓存也清了，`resync()` 拿到的 opening snap
 - `test-planner-compaction.mjs`（19）：合成 compaction 括号 + 独立 prune，验证修剪/级联及官方校验器全过；真错位 step 负向测试；`turnsAtSeqs` 稳定定位
 - `test-host-safety.mjs`（45）：maintenance/压缩忙拒删、flush/close/rebind 失败与重试、租约保护、串行锁并发、非破坏 edit/还原/空文本拒绝/规则写失败回滚/删轮不污染磁盘原文
 - `test-client-ux-safety.mjs`（37）：全文拉取失败不开编辑器、3000 字全文不截断、空文本本地拦截、保存/删除中禁止 Esc/遮罩/取消/重复提交、in-flight 去重、`targetSeqs` 传递、还原按钮链路
+
+- `test-head-order-repair.mjs`（18）：keepPrompt/无头 surface 保护头护栏、`repairOrphanBeforeHead` 无损重排修复（含引用重映射、消息零丢失、官方校验器认证）、`op:repairHead` 路由端到端
 
 改写结果用 DSH 自己的校验器验收，而不是只看能否解析：
 
